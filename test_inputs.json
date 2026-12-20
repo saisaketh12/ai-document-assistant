@@ -1,0 +1,10 @@
+[
+  {
+    "name": "standard_business_request_new_conversation",
+    "request": "Create a business proposal for a small company to introduce a monthly employee learning program. Include objectives, activities, timeline, budget considerations, and success metrics."
+  },
+  {
+    "name": "complex_ambiguous_request_new_conversation",
+    "request": "Prepare a project plan for launching an internal knowledge portal. We want it quickly, but security review must happen before launch. Budget and team size are not decided. Suggest a realistic sequence, identify assumptions and risks, and include milestones and measurable success criteria."
+  }
+]
