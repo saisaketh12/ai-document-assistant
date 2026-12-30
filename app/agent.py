@@ -1,9 +1,10 @@
 
 import logging
+import os
 import re
 import sqlite3
 import uuid
-
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from pathlib import Path
 from docx import Document
 from sqlalchemy import create_engine
 
+from langfuse import get_client, propagate_attributes
+from langfuse.langchain import CallbackHandler
 from langchain_ollama import ChatOllama
 from langchain_core.messages import HumanMessage, AIMessage
 from langchain_community.chat_message_histories import SQLChatMessageHistory
@@ -39,8 +42,35 @@ RECENT_TURNS = 3
 RECENT_MESSAGES = RECENT_TURNS * 2
 SUMMARY_TARGET_TOKENS = 600
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+langfuse_client = None
+
+langfuse_tracing_enabled = (
+    os.getenv("LANGFUSE_TRACING_ENABLED", "true").lower() != "false"
+)
+
+langfuse_credentials_configured = all((
+    os.getenv("LANGFUSE_PUBLIC_KEY"),
+    os.getenv("LANGFUSE_SECRET_KEY"),
+))
+
+if langfuse_tracing_enabled and langfuse_credentials_configured:
+    try:
+        langfuse_client = get_client()
+        logger.info("Langfuse tracing initialized successfully.")
+    except Exception:
+        logger.exception(
+            "Langfuse initialization failed. "
+            "Continuing without Langfuse tracing."
+        )
+elif langfuse_tracing_enabled:
+    logger.info(
+        "Langfuse credentials are not configured. "
+        "Continuing without Langfuse tracing."
+    )
+else:
+    logger.info("Langfuse tracing is disabled.")
 
 
 # =========================================================
@@ -405,12 +435,45 @@ def extract_response_text(content):
     )
 
 
-def invoke_llm(prompt):
+def invoke_llm(prompt, operation_name="generate-response"):
+    start_time = time.perf_counter()
 
-    response = llm.invoke(prompt)
+    logger.info("LLM invocation started. operation=%s", operation_name)
 
-    return extract_response_text(response.content)
+    try:
+        if langfuse_client is None:
+            response = llm.invoke(prompt)
+        else:
+            response = llm.invoke(
+                prompt,
+                config={
+                    "callbacks": [CallbackHandler()],
+                    "run_name": operation_name,
+                }
+            )
 
+        result = extract_response_text(response.content)
+
+        duration_ms = (time.perf_counter() - start_time) * 1000
+
+        logger.info(
+            "LLM invocation completed. operation=%s duration_ms=%.2f",
+            operation_name,
+            duration_ms,
+        )
+
+        return result
+
+    except Exception:
+        duration_ms = (time.perf_counter() - start_time) * 1000
+
+        logger.exception(
+            "LLM invocation failed. operation=%s duration_ms=%.2f",
+            operation_name,
+            duration_ms,
+        )
+
+        raise
 
 # =========================================================
 # 6. TOKEN ESTIMATION
@@ -578,7 +641,10 @@ Instructions:
 - Return only the updated summary.
 """
 
-    summary = invoke_llm(prompt)
+    summary = invoke_llm(
+        prompt,
+        operation_name="summarize-conversation"
+    )
 
     if not summary:
         raise ValueError("The LLM generated an empty summary.")
@@ -790,6 +856,9 @@ def chat_with_agent(user_message, conversation_id):
     Drafts are stored in SQLite.
     No Word document is created here.
     """
+    logger.info(
+    "Chat processing started. conversation_id=%s",
+    conversation_id)
 
     if (
         not isinstance(user_message, str)
@@ -806,12 +875,42 @@ def chat_with_agent(user_message, conversation_id):
         conversation_id
     )
 
+    if langfuse_client is None:
+        return _chat_with_agent(user_message, conversation_id)
+
+    with langfuse_client.start_as_current_observation(
+        as_type="span",
+        name="chat-response",
+        input={"message": user_message},
+    ) as trace:
+        with propagate_attributes(
+            session_id=conversation_id,
+            trace_name="chat-response",
+            metadata={"feature": "document-assistant"},
+        ):
+            result = _chat_with_agent(
+                user_message,
+                conversation_id
+            )
+
+        trace.update(
+            output={"response": result["response"]}
+        )
+        return result
+
+
+def _chat_with_agent(user_message, conversation_id):
+
     history = get_history(conversation_id)
 
     # Retrieve context before saving the latest user message.
     context = get_llm_context(conversation_id)
 
     current_draft = get_latest_draft(conversation_id)
+    logger.info(
+    "Conversation context retrieved. conversation_id=%s has_existing_draft=%s",
+    conversation_id,
+    bool(current_draft))
 
     recent_context = "\n".join(
         f"{message['role']}: {message['content']}"
@@ -953,9 +1052,16 @@ Additional rules:
 - Never claim a Word document has been generated unless it actually has been created.
 
 """
+    logger.info(
+    "Preparing to generate AI response. conversation_id=%s",
+    conversation_id)
 
     # Generate the AI response before saving the new messages.
-    raw_response = invoke_llm(prompt)
+    raw_response = invoke_llm(
+        prompt,
+        operation_name="generate-document-response"
+    )
+
 
     if not raw_response:
         raise ValueError("The AI returned an empty response.")
@@ -963,6 +1069,9 @@ Additional rules:
     response_type, assistant_message = parse_ai_output(
         raw_response
     )
+
+    logger.info(
+    "AI response parsed. conversation_id=%s response_type=%s",conversation_id,response_type)
 
     if not assistant_message:
         raise ValueError("The AI returned an empty response.")
@@ -979,12 +1088,20 @@ Additional rules:
 
         draft_updated = True
 
+        logger.info(
+    "Document draft saved. conversation_id=%s",
+    conversation_id)
+
         # Display the complete generated draft in the chat.
         assistant_message = assistant_message
-
+     
     # Save the conversation only after successful AI response.
     history.add_user_message(user_message)
     history.add_ai_message(assistant_message)
+
+    logger.info(
+    "Conversation messages saved. conversation_id=%s",
+    conversation_id)
 
     update_conversation_title(
         conversation_id,
@@ -1002,6 +1119,10 @@ Additional rules:
             "Conversation summarization failed."
         )
         summary_updated = False
+
+    logger.info(
+    "Chat processing completed. conversation_id=%s draft_updated=%s summary_updated=%s",
+    conversation_id,draft_updated,summary_updated)
 
     return {
         "conversation_id": conversation_id,
@@ -1225,6 +1346,9 @@ def generate_document_from_conversation(conversation_id):
     # Create a unique DOCX file using the saved draft.
     document_id, document_path = write_docx(content)
 
+    logger.info(
+    "Word document file created successfully. document_id=%s path=%s",document_id,document_path)
+
     try:
         version = save_document_metadata(
             document_id,
@@ -1239,10 +1363,12 @@ def generate_document_from_conversation(conversation_id):
         raise
 
     logger.info(
-        "Generated document version %s for conversation %s",
-        version,
-        conversation_id
-    )
+    "Document generation completed successfully. "
+    "document_id=%s conversation_id=%s version=%s draft_revision=%s",
+    document_id,
+    conversation_id,
+    version,
+    saved_draft["revision"] )
 
     return {
         "conversation_id": conversation_id,

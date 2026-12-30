@@ -1,12 +1,20 @@
-
 import logging
 import re
+import time
 
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+from app.logging_config import (
+    configure_logging,
+    request_id_context,
+)
+
+# Initialize logging before importing the agent.
+configure_logging()
 
 from app.agent import (
     OUTPUT_DIR,
@@ -22,17 +30,77 @@ from app.agent import (
 )
 
 
+
 # =========================================================
 # APPLICATION INITIALIZATION
 # =========================================================
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="AI Document Assistant",
     version="2.1.0"
 )
+
+
+@app.middleware("http")
+async def log_requests(request, call_next):
+    """
+    Log every HTTP request with a unique request ID and duration.
+    """
+
+    request_id = str(uuid4())
+
+    # Make the request ID available to all application loggers.
+    token = request_id_context.set(request_id)
+
+    request.state.request_id = request_id
+
+    start_time = time.perf_counter()
+
+    logger.info(
+        "HTTP request started. method=%s path=%s",
+        request.method,
+        request.url.path
+    )
+
+    try:
+        response = await call_next(request)
+
+        duration_ms = (
+            time.perf_counter() - start_time
+        ) * 1000
+
+        response.headers["X-Request-ID"] = request_id
+
+        logger.info(
+            "HTTP request completed. method=%s path=%s "
+            "status_code=%s duration_ms=%.2f",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms
+        )
+
+        return response
+
+    except Exception:
+        duration_ms = (
+            time.perf_counter() - start_time
+        ) * 1000
+
+        logger.exception(
+            "HTTP request failed. method=%s path=%s "
+            "duration_ms=%.2f",
+            request.method,
+            request.url.path,
+            duration_ms
+        )
+
+        raise
+
+    finally:
+        request_id_context.reset(token)
 
 
 # =========================================================
@@ -62,8 +130,7 @@ class GenerateDocumentRequest(BaseModel):
         min_length=8,
         max_length=80
     )
-
-
+    
 # =========================================================
 # HEALTH CHECK
 # =========================================================

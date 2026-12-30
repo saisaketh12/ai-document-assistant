@@ -9,3 +9,5 @@ langchain-core
 langchain-ollama
 langchain-community 
 sqlalchemy
+langfuse==4.18.0
+python-dotenv>=1.0
